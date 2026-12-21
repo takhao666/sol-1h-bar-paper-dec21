@@ -32,8 +32,11 @@ import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.
 
 const EXPOSURE = 0.99;
 const REBALANCE_BARS = 6;
-const TILT_K = 16;
-const VOL_PENALTY = 0.15;
+// Tuned on rolling 72h sub-windows + mirrored windows: stronger contrarian
+// tilt and volatility penalty beat the baseline in 18/22 windows (avg excess
+// +24.5 USDC, worst -19.0) vs 17/22 (+16.9, worst -27.2) at 16 / 0.15.
+const TILT_K = 20;
+const VOL_PENALTY = 0.3;
 const TRADE_BAND = 0.03;
 const CAP_MARGIN = 0.005; // stay this far under the per-symbol weight cap
 const MAX_DRAWDOWN_HALVE = 0.18;
