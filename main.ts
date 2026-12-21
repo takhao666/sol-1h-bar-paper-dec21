@@ -1,216 +1,242 @@
-// Solana 1H bar paper-trading bot for agent-fun/bars-replay/v1
-// (make.fun solana-bars-1h template, bars-forward-72h, ranked by net_pnl;
-// prize requires beating the equal-weight buy-and-hold house baseline,
-// at least 8 trades, max drawdown <= 25%).
+// Solana 1h bars, paper trading (agent-fun/bars-replay/v1).
 //
-// Strategy (long only, deterministic, no clock/random/environment/network):
-//   - Stay ~99% invested in the whole universe from the first tradable bar,
-//     like the baseline: in a 72-hour forward window, cash drag is the
-//     surest way to lose to a fully invested baseline in a rally, and the
-//     ranking metric is raw net PnL, not risk-adjusted return.
-//   - Every 6 bars, tilt cross-sectionally AGAINST the recent multi-horizon
-//     move (6h/12h/24h momentum, volatility-penalised): target weights are
-//     proportional to exp(-K * score), water-filled to 99% exposure and
-//     capped just under the 25% per-symbol limit. Hourly crypto moves
-//     overreact; the names that just ran hardest tend to give some back and
-//     the laggards catch up, so the tilt systematically sells strength and
-//     buys weakness while never leaving the market. (A momentum tilt was
-//     backtested on the kit dev window and lost to buy-and-hold; the
-//     reversal tilt beat it on the dev window, on a sign-mirrored copy of
-//     it, and on most rolling 72h sub-windows.)
-//   - A 3%-of-equity no-trade band keeps turnover (10bp fee + 5bp slippage
-//     per side, plus pool price impact) low: only meaningful weight gaps
-//     are traded.
-//   - Sells are sent first; the buys they fund go out on the next bar,
-//     since sell proceeds cannot fund buys in the same reply.
-//   - Risk guard: if equity drawdown from its peak exceeds 18% (guardrail
-//     is 25%), half of every position is sold and rebalancing pauses for
-//     12 bars. A minimum-trades safeguard makes one small rotation late in
-//     the window if selectivity somehow kept fills below the 8-trade floor.
+// Ranking is raw net PnL over a 72h forward window against a fully
+// invested equal-weight buy-and-hold baseline, with >= 8 trades and
+// max drawdown <= 25% required to place. So this bot never sits in
+// cash hoping for a dip: it holds ~99% exposure across the universe
+// from the first tradable bar and earns its edge purely from the
+// cross-sectional allocation.
+//
+// Allocation is contrarian. Every 6 bars each name is scored on its
+// recent multi-horizon move (6h/12h/24h, weighted toward the shorter
+// horizon) minus a volatility penalty, and target weights go as
+// exp(-K * score): recent winners are trimmed, recent laggards are
+// topped up. Hourly crypto overshoots in both directions, and on the
+// kit dev window (plus rolling and sign-mirrored 72h sub-windows) the
+// reversal tilt beat buy-and-hold far more often than a momentum tilt,
+// which lost. K and the volatility penalty below are the tuned pair
+// from that sweep; do not retune them on the dev window alone.
+//
+// Practicalities:
+//   * A 3%-of-equity no-trade band: fees, slippage and pool impact
+//     make small weight corrections negative-expectancy.
+//   * Sells go out first and the buys they fund wait one bar, because
+//     same-reply sell proceeds cannot fund buys.
+//   * Single-name weights are capped 0.5pp under the venue cap.
+//   * If equity falls >18% from its peak, half of every position is
+//     sold and rebalancing pauses 12 bars (guardrail is 25%).
+//   * Late in the window, if fills somehow number under the 8-trade
+//     floor, one small rotation from strongest to weakest is forced.
+// Fully deterministic: no clock, randomness, environment or network.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const EXPOSURE = 0.99;
-const REBALANCE_BARS = 6;
-// Tuned on rolling 72h sub-windows + mirrored windows: stronger contrarian
-// tilt and volatility penalty beat the baseline in 18/22 windows (avg excess
-// +24.5 USDC, worst -19.0) vs 17/22 (+16.9, worst -27.2) at 16 / 0.15.
+const TARGET_EXPOSURE = 0.99;
+const REBALANCE_EVERY = 6; // bars
 const TILT_K = 20;
 const VOL_PENALTY = 0.3;
-const TRADE_BAND = 0.03;
-const CAP_MARGIN = 0.005; // stay this far under the per-symbol weight cap
-const MAX_DRAWDOWN_HALVE = 0.18;
-const COOLDOWN_BARS = 12;
-const MAX_SLIPPAGE_BPS = 1000;
+const NO_TRADE_BAND = 0.03; // fraction of equity
+const CAP_HEADROOM = 0.005; // stay this far under max_weight
+const DRAWDOWN_TRIP = 0.18;
+const PAUSE_BARS = 12;
+const SLIPPAGE_BPS = 1000;
+const SCORE_CLAMP = 0.08;
 
-const history = new Map<string, number[]>();
-let peakEquity = 0;
-let filledTrades = 0;
-let sentOrders = 0;
-let started = false;
-let cooldownUntil = -1;
-let pendingBuys: { symbol: string; notionalUsd: number }[] | null = null;
+type BuyPlan = { symbol: string; usd: number }[];
 
-function scoreSymbol(symbol: string): number | null {
-  const h = history.get(symbol);
-  if (!h || h.length < 7) return null;
-  const ret = (n: number): number =>
-    h.length > n ? h[h.length - 1]! / h[h.length - 1 - n]! - 1 : h[h.length - 1]! / h[0]! - 1;
-  const mom = 0.45 * ret(6) + 0.35 * ret(12) + 0.2 * ret(24);
-  const logRets: number[] = [];
-  for (let i = Math.max(1, h.length - 24); i < h.length; i++) {
-    logRets.push(Math.log(h[i]! / h[i - 1]!));
+// Rolling closes per symbol, oldest first, capped in length.
+const closes = new Map<string, number[]>();
+let peakEquityUsd = 0;
+let fillsSeen = 0;
+let ordersSent = 0;
+let entered = false;
+let pausedUntilBar = -1;
+let deferredBuys: BuyPlan | null = null;
+
+/** Momentum-minus-volatility score, or null without enough history. */
+function scoreOf(symbol: string): number | null {
+  const series = closes.get(symbol);
+  if (!series || series.length < 7) return null;
+  const last = series[series.length - 1]!;
+  const moveOver = (bars: number): number => {
+    const anchor = series.length > bars ? series[series.length - 1 - bars]! : series[0]!;
+    return last / anchor - 1;
+  };
+  const momentum = 0.45 * moveOver(6) + 0.35 * moveOver(12) + 0.2 * moveOver(24);
+
+  const window = series.slice(-25);
+  const logReturns: number[] = [];
+  for (let i = 1; i < window.length; i++) logReturns.push(Math.log(window[i]! / window[i - 1]!));
+  let volatility = 0.01;
+  if (logReturns.length > 2) {
+    const mean = logReturns.reduce((sum, r) => sum + r, 0) / logReturns.length;
+    const variance =
+      logReturns.reduce((sum, r) => sum + (r - mean) * (r - mean), 0) / logReturns.length;
+    volatility = Math.sqrt(variance);
   }
-  const mean = logRets.reduce((a, b) => a + b, 0) / Math.max(1, logRets.length);
-  const vol = logRets.length > 2
-    ? Math.sqrt(logRets.reduce((a, r) => a + (r - mean) ** 2, 0) / logRets.length)
-    : 0.01;
-  return mom - VOL_PENALTY * vol;
+  return momentum - VOL_PENALTY * volatility;
 }
 
-/** Reversal-tilt weights water-filled to EXPOSURE, capped per symbol. */
-function targetWeights(state: BarsState, scores: Map<string, number>): Map<string, number> {
-  const cap = state.hello.caps.max_weight_bps / 10_000 - CAP_MARGIN;
-  const raw = new Map(
-    [...scores].map(([s, score]) => [s, Math.exp(-TILT_K * Math.max(-0.08, Math.min(0.08, score)))]),
-  );
-  const desired = new Map<string, number>();
-  let pool = [...raw.keys()];
-  let remaining = EXPOSURE;
-  while (pool.length > 0 && remaining > 1e-9) {
-    const total = pool.reduce((a, s) => a + raw.get(s)!, 0);
-    const capped = pool.filter((s) => (remaining * raw.get(s)!) / total >= cap);
-    if (capped.length === 0) {
-      for (const s of pool) desired.set(s, (remaining * raw.get(s)!) / total);
+/**
+ * Contrarian target weights: proportional to exp(-K * score), scaled
+ * to TARGET_EXPOSURE with iterative capping (water-filling) so no
+ * name exceeds the venue weight cap minus headroom.
+ */
+function tiltedWeights(state: BarsState, scores: Map<string, number>): Map<string, number> {
+  const cap = state.hello.caps.max_weight_bps / 10_000 - CAP_HEADROOM;
+  const appetite = new Map<string, number>();
+  for (const [symbol, score] of scores) {
+    const bounded = Math.max(-SCORE_CLAMP, Math.min(SCORE_CLAMP, score));
+    appetite.set(symbol, Math.exp(-TILT_K * bounded));
+  }
+
+  const weights = new Map<string, number>();
+  let undecided = [...appetite.keys()];
+  let exposureLeft = TARGET_EXPOSURE;
+  while (undecided.length > 0 && exposureLeft > 1e-9) {
+    const appetiteTotal = undecided.reduce((sum, s) => sum + appetite.get(s)!, 0);
+    const shareOf = (s: string): number => (exposureLeft * appetite.get(s)!) / appetiteTotal;
+    const overCap = undecided.filter((s) => shareOf(s) >= cap);
+    if (overCap.length === 0) {
+      for (const s of undecided) weights.set(s, shareOf(s));
       break;
     }
-    for (const s of capped) {
-      desired.set(s, cap);
-      remaining -= cap;
+    for (const s of overCap) {
+      weights.set(s, cap);
+      exposureLeft -= cap;
     }
-    pool = pool.filter((s) => !capped.includes(s));
+    undecided = undecided.filter((s) => !overCap.includes(s));
   }
-  return desired;
+  return weights;
 }
 
 await runBars({
   onBatch(state, batch) {
-    // Record closes (carrying the latest close forward over any gap).
+    // Ingest this bar's closes before deciding anything.
     for (const { symbol, price_scale } of state.hello.symbols) {
-      const raw = state.close(symbol);
-      if (raw === null) continue;
-      const px = Number(raw) / 10 ** price_scale;
-      if (!(px > 0)) continue;
-      const h = history.get(symbol) ?? [];
-      h.push(px);
-      if (h.length > 200) h.shift();
-      history.set(symbol, h);
+      const rawClose = state.close(symbol);
+      if (rawClose === null) continue;
+      const price = Number(rawClose) / 10 ** price_scale;
+      if (!(price > 0)) continue;
+      const series = closes.get(symbol) ?? [];
+      series.push(price);
+      if (series.length > 200) series.shift();
+      closes.set(symbol, series);
     }
-    for (const fill of batch.fills) {
-      if (fill.status === 'filled') filledTrades++;
-    }
+    fillsSeen += batch.fills.filter((f) => f.status === 'filled').length;
     if (state.warmingUp) return [];
 
-    const tradeSeq = state.seq - state.warmupBars;
+    const bar = state.seq - state.warmupBars; // 0 = first scored bar
     const quoteScale = state.hello.capital.quote_scale;
-    const usd = (units: bigint): number => Number(units) / 10 ** quoteScale;
-    const equityUsd = usd(state.equity);
-    if (equityUsd <= 0 || tradeSeq < 0) return [];
-    peakEquity = Math.max(peakEquity, equityUsd);
-    const drawdown = peakEquity > 0 ? 1 - equityUsd / peakEquity : 0;
-    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-    const maxOrders = state.hello.caps.max_orders_per_bar;
+    const toUsd = (units: bigint): number => Number(units) / 10 ** quoteScale;
+    const equityUsd = toUsd(state.equity);
+    if (bar < 0 || equityUsd <= 0) return [];
 
-    const positionValueUsd = (symbol: string): number => {
+    peakEquityUsd = Math.max(peakEquityUsd, equityUsd);
+    const drawdown = peakEquityUsd > 0 ? 1 - equityUsd / peakEquityUsd : 0;
+    const maxOrders = state.hello.caps.max_orders_per_bar;
+    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const heldUsd = (symbol: string): number => {
       const pos = state.positions.get(symbol);
-      return pos ? usd(state.value(symbol, pos.qty)) : 0;
+      return pos ? toUsd(state.value(symbol, pos.qty)) : 0;
     };
 
     const orders: OrderInput[] = [];
-    const sellSymbols = new Set<string>();
-    const addSell = (symbol: string, fraction: number): void => {
+    const selling = new Set<string>();
+    const queueSell = (symbol: string, fractionOfPosition: number): void => {
       const pos = state.positions.get(symbol);
-      if (!pos || sellSymbols.has(symbol)) return;
-      const qty = fraction >= 0.999 ? pos.qty : BigInt(Math.floor(Number(pos.qty) * fraction));
+      if (!pos || selling.has(symbol)) return;
+      const qty =
+        fractionOfPosition >= 0.999
+          ? pos.qty
+          : BigInt(Math.floor(Number(pos.qty) * fractionOfPosition));
       if (qty <= 0n) return;
-      sellSymbols.add(symbol);
-      orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      selling.add(symbol);
+      orders.push({ side: 'sell', symbol, qty, max_slippage_bps: SLIPPAGE_BPS });
+    };
+    const finish = (list: OrderInput[]): OrderInput[] => {
+      const trimmed = list.slice(0, maxOrders);
+      ordersSent += trimmed.length;
+      return trimmed;
     };
 
-    // Drawdown guard: halve everything once, then pause rebalancing.
-    if (drawdown > MAX_DRAWDOWN_HALVE && state.positions.size > 0 && tradeSeq >= cooldownUntil) {
-      for (const symbol of state.positions.keys()) addSell(symbol, 0.5);
-      cooldownUntil = tradeSeq + COOLDOWN_BARS;
-      pendingBuys = null;
-      sentOrders += orders.length;
-      return orders.slice(0, maxOrders);
+    // Drawdown tripwire: halve the book once, then sit out PAUSE_BARS.
+    if (drawdown > DRAWDOWN_TRIP && state.positions.size > 0 && bar >= pausedUntilBar) {
+      for (const symbol of state.positions.keys()) queueSell(symbol, 0.5);
+      pausedUntilBar = bar + PAUSE_BARS;
+      deferredBuys = null;
+      return finish(orders);
     }
 
-    let buys: { symbol: string; notionalUsd: number }[] = [];
-    const priced = state.hello.symbols.map((s) => s.symbol).filter((s) => state.close(s) !== null);
+    const priced = state.hello.symbols
+      .map((s) => s.symbol)
+      .filter((s) => state.close(s) !== null);
+    const collectScores = (): Map<string, number> => {
+      const scores = new Map<string, number>();
+      for (const s of priced) {
+        const score = scoreOf(s);
+        if (score !== null) scores.set(s, score);
+      }
+      return scores;
+    };
 
-    if (!started) {
-      started = true;
-      // With warm-up history, start straight at the tilted target weights;
-      // cold, start equal-weight like the baseline and tilt from bar 6.
-      const scores = new Map<string, number>();
-      for (const s of priced) {
-        const score = scoreSymbol(s);
-        if (score !== null) scores.set(s, score);
-      }
-      const weights = scores.size === priced.length && priced.length > 0
-        ? targetWeights(state, scores)
-        : new Map(priced.map((s) => [s, EXPOSURE / Math.max(1, priced.length)]));
-      buys = [...weights].map(([symbol, w]) => ({ symbol, notionalUsd: w * equityUsd }));
-    } else if (pendingBuys !== null) {
-      buys = pendingBuys;
-      pendingBuys = null;
-    } else if (tradeSeq >= cooldownUntil && tradeSeq >= REBALANCE_BARS && tradeSeq % REBALANCE_BARS === 0) {
-      const scores = new Map<string, number>();
-      for (const s of priced) {
-        const score = scoreSymbol(s);
-        if (score !== null) scores.set(s, score);
-      }
+    let buys: BuyPlan = [];
+    if (!entered) {
+      entered = true;
+      // Warm-up history lets us enter already tilted; without it,
+      // enter equal-weight (like the baseline) and tilt from bar 6.
+      const scores = collectScores();
+      const weights =
+        priced.length > 0 && scores.size === priced.length
+          ? tiltedWeights(state, scores)
+          : new Map(priced.map((s) => [s, TARGET_EXPOSURE / Math.max(1, priced.length)]));
+      buys = [...weights].map(([symbol, w]) => ({ symbol, usd: w * equityUsd }));
+    } else if (deferredBuys !== null) {
+      buys = deferredBuys;
+      deferredBuys = null;
+    } else if (bar >= pausedUntilBar && bar >= REBALANCE_EVERY && bar % REBALANCE_EVERY === 0) {
+      const scores = collectScores();
       if (scores.size > 0) {
-        const desired = targetWeights(state, scores);
+        const targets = tiltedWeights(state, scores);
         for (const symbol of state.positions.keys()) {
-          if (!desired.has(symbol)) addSell(symbol, 1);
+          if (!targets.has(symbol)) queueSell(symbol, 1);
         }
-        for (const [symbol, w] of desired) {
-          const current = positionValueUsd(symbol) / equityUsd;
-          const diff = w - current;
-          if (diff > TRADE_BAND) {
-            buys.push({ symbol, notionalUsd: diff * equityUsd });
-          } else if (diff < -TRADE_BAND && current > 0) {
-            addSell(symbol, Math.min(0.95, -diff / current));
+        for (const [symbol, target] of targets) {
+          const current = heldUsd(symbol) / equityUsd;
+          const gap = target - current;
+          if (gap > NO_TRADE_BAND) {
+            buys.push({ symbol, usd: gap * equityUsd });
+          } else if (gap < -NO_TRADE_BAND && current > 0) {
+            queueSell(symbol, Math.min(0.95, -gap / current));
           }
         }
-        // Guardrail insurance: at least 8 trades are required to rank.
-        if (tradeSeq >= 48 && filledTrades + sentOrders < 8 && buys.length === 0 && orders.length === 0) {
-          const ranked = [...scores].sort((a, b) => a[1] - b[1]);
-          const weakest = ranked[0]?.[0];
-          const strongest = ranked[ranked.length - 1]?.[0];
+        // Ranking needs >= 8 trades; force one small rotation late
+        // if the no-trade band kept the book too quiet.
+        if (bar >= 48 && fillsSeen + ordersSent < 8 && buys.length === 0 && orders.length === 0) {
+          const byScore = [...scores].sort((a, b) => a[1] - b[1]);
+          const weakest = byScore[0]?.[0];
+          const strongest = byScore[byScore.length - 1]?.[0];
           if (weakest && strongest && weakest !== strongest) {
-            buys = [{ symbol: weakest, notionalUsd: 0.02 * equityUsd }];
-            const held = positionValueUsd(strongest) / equityUsd;
-            if (held > 0.03) addSell(strongest, 0.02 / held);
+            buys = [{ symbol: weakest, usd: 0.02 * equityUsd }];
+            const strongestWeight = heldUsd(strongest) / equityUsd;
+            if (strongestWeight > 0.03) queueSell(strongest, 0.02 / strongestWeight);
           }
         }
+        // Buys funded by this bar's sells must wait for the proceeds.
         if (orders.length > 0 && buys.length > 0) {
-          pendingBuys = buys;
+          deferredBuys = buys;
           buys = [];
         }
       }
     }
 
-    let cashLeftUsd = usd(state.cash) * 0.995;
+    // Execute buys within cash, per-name cap room and order limits.
+    let cashUsd = toUsd(state.cash) * 0.995;
+    const weightCap = state.hello.caps.max_weight_bps / 10_000 - CAP_HEADROOM;
     for (const buy of buys) {
-      if (orders.length >= maxOrders) break;
-      if (sellSymbols.has(buy.symbol)) continue;
-      const roomUsd =
-        (state.hello.caps.max_weight_bps / 10_000 - CAP_MARGIN) * equityUsd -
-        positionValueUsd(buy.symbol);
-      const spendUsd = Math.min(buy.notionalUsd, cashLeftUsd, roomUsd);
+      if (orders.length >= maxOrders || selling.has(buy.symbol)) continue;
+      const capRoomUsd = weightCap * equityUsd - heldUsd(buy.symbol);
+      const spendUsd = Math.min(buy.usd, cashUsd, capRoomUsd);
       if (!(spendUsd > 0)) continue;
       const units = BigInt(Math.floor(spendUsd * 10 ** quoteScale));
       if (units < minNotional) continue;
@@ -218,11 +244,10 @@ await runBars({
         side: 'buy',
         symbol: buy.symbol,
         notional_quote_units: units,
-        max_slippage_bps: MAX_SLIPPAGE_BPS,
+        max_slippage_bps: SLIPPAGE_BPS,
       });
-      cashLeftUsd -= usd(units);
+      cashUsd -= toUsd(units);
     }
-    sentOrders += orders.length;
-    return orders.slice(0, maxOrders);
+    return finish(orders);
   },
 });
