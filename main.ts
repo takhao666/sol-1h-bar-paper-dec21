@@ -231,12 +231,19 @@ await runBars({
     }
 
     // Execute buys within cash, per-name cap room and order limits.
+    // Deferred buys were sized against last bar's equity, so their
+    // total can exceed the cash actually available now; scale the
+    // whole plan down proportionally instead of filling first-come,
+    // which would bias the book toward whichever symbols happen to
+    // sort first and distort the intended tilt.
     let cashUsd = toUsd(state.cash) * 0.995;
     const weightCap = state.hello.caps.max_weight_bps / 10_000 - CAP_HEADROOM;
+    const plannedUsd = buys.reduce((sum, b) => sum + Math.max(0, b.usd), 0);
+    const buyScale = plannedUsd > cashUsd && plannedUsd > 0 ? cashUsd / plannedUsd : 1;
     for (const buy of buys) {
       if (orders.length >= maxOrders || selling.has(buy.symbol)) continue;
       const capRoomUsd = weightCap * equityUsd - heldUsd(buy.symbol);
-      const spendUsd = Math.min(buy.usd, cashUsd, capRoomUsd);
+      const spendUsd = Math.min(buy.usd * buyScale, cashUsd, capRoomUsd);
       if (!(spendUsd > 0)) continue;
       const units = BigInt(Math.floor(spendUsd * 10 ** quoteScale));
       if (units < minNotional) continue;
